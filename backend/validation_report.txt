@@ -1,0 +1,14 @@
+PHONE NUMBER VALIDATION REPORT
+============================================================
+Total leads:     272
+Valid numbers:   271
+Invalid numbers: 1
+Validity rate:   99.6%
+
+--- Valid by Region ---
+North America (+1): 268
+India (+91):        1
+Other:              2
+
+--- All Invalid Numbers ---
+  ID  202 | Rizu Cozhaven Custom | +9                   | TOO_SHORT_1_digits

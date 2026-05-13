@@ -20,6 +20,8 @@ class Campaign(SQLModel, table=True):
     name: str
     status: str = Field(default="scheduled") # scheduled, active, paused, completed
     template: str
+    media_url: Optional[str] = None
+    channel: str = Field(default="sms") # sms, whatsapp
     created_at: datetime = Field(default_factory=datetime.utcnow)
     scheduled_at: Optional[datetime] = None
     
@@ -33,6 +35,7 @@ class Message(SQLModel, table=True):
     direction: str # inbound, outbound
     status: str = Field(default="sent") # sent, delivered, failed, received
     intent: Optional[str] = None # location, financing, price, interested, not_interested
+    media_url: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     twilio_sid: Optional[str] = None
     

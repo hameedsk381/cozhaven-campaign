@@ -1,0 +1,19 @@
+{
+  "total": 272,
+  "valid": 271,
+  "invalid": 1,
+  "rate": 99.6,
+  "na": 268,
+  "india": 1,
+  "other": 2,
+  "invalid_list": [
+    {
+      "id": 202,
+      "name": "Rizu Cozhaven Customer Whatsapp",
+      "phone": "+9",
+      "issues": [
+        "TOO_SHORT"
+      ]
+    }
+  ]
+}

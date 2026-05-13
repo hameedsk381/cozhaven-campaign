@@ -46,7 +46,7 @@ app.add_middleware(
 @app.post("/sync/products")
 async def sync_products(session: Session = Depends(get_session)):
     """Reads the Excel file and updates the Product database."""
-    file_path = "/home/cognitbotz/campaign/Cozhaven Retail Price list for Imported furniture 1.xlsx"
+    file_path = "../Cozhaven Retail Price list for Imported furniture 1.xlsx"
     try:
         # Load Excel with pandas
         df = pd.read_excel(file_path)
@@ -137,8 +137,8 @@ def clean_phone(val: Any) -> Optional[str]:
 async def sync_leads(session: Session = Depends(get_session)):
     """Consolidates leads from multiple CSV sources with a high-recall strategy."""
     sources = [
-        {"path": "/home/cognitbotz/campaign/Cozhaven Leads.csv", "name": "CozaLeads", "header": 0},
-        {"path": "/home/cognitbotz/campaign/Customer list CZ.csv", "name": "CustomerCZ", "header": None}
+        {"path": "../Cozhaven Leads.csv", "name": "CozaLeads", "header": 0},
+        {"path": "../Customer list CZ.csv", "name": "CustomerCZ", "header": None}
     ]
     
     # Optional: Clear leads to prevent confusion during testing
@@ -257,10 +257,14 @@ async def twilio_webhook(request: Request, session: Session = Depends(get_sessio
     body = form_data.get("Body")
     
     # 1. Store incoming message
-    lead = session.exec(select(Lead).where(Lead.phone_number == from_number)).first()
+    # Handle WhatsApp prefix
+    channel = "whatsapp" if from_number.startswith("whatsapp:") else "sms"
+    phone_clean = from_number.replace("whatsapp:", "")
+    
+    lead = session.exec(select(Lead).where(Lead.phone_number == phone_clean)).first()
     if not lead:
         # Create mystery lead if missing
-        lead = Lead(first_name="Visitor", phone_number=from_number)
+        lead = Lead(first_name="Visitor", phone_number=phone_clean)
         session.add(lead)
         session.commit()
         session.refresh(lead)
@@ -290,10 +294,10 @@ async def twilio_webhook(request: Request, session: Session = Depends(get_sessio
     session.add(incoming_msg)
     
     # 4. Generate response
-    response_text = logic.get_response_for_intent(intent, products_context)
+    response_text = logic.get_response_for_intent(intent, products_context, body)
     
     # 5. Send via Twilio
-    sid = logic.send_sms(from_number, response_text)
+    sid = logic.send_message(phone_clean, response_text, channel=channel)
     
     outbound_msg = Message(
         lead_id=lead.id,
@@ -309,38 +313,56 @@ async def twilio_webhook(request: Request, session: Session = Depends(get_sessio
 
 def process_campaign_sending(campaign_id: int):
     """Background task to send messages with rate limiting."""
+    # Get leads first
     with Session(engine) as session:
+        leads = session.exec(select(Lead)).all()
         campaign = session.get(Campaign, campaign_id)
         if not campaign:
             return
-            
-        leads = session.exec(select(Lead)).all()
-        for lead in leads:
-            # Personalization
-            msg_text = campaign.template.replace("{{FirstName}}", lead.first_name)
-            
-            # Send
-            sid = logic.send_sms(lead.phone_number, msg_text)
-            
-            # Log
+        template = campaign.template
+        media_url = campaign.media_url
+        channel = campaign.channel
+
+    for lead in leads:
+        # Resume Logic: Skip if we already sent to this lead for this campaign
+        with Session(engine) as session:
+            existing = session.exec(
+                select(Message).where(Message.campaign_id == campaign_id, Message.lead_id == lead.id)
+            ).first()
+            if existing:
+                continue
+
+        # Personalization
+        msg_text = template.replace("{{FirstName}}", lead.first_name)
+        
+        # Send
+        sid = logic.send_message(lead.phone_number, msg_text, media_url, channel=channel)
+        
+        # Log in a new session to avoid long locks
+        with Session(engine) as session:
             message = Message(
                 lead_id=lead.id,
-                campaign_id=campaign.id,
+                campaign_id=campaign_id,
                 content=msg_text,
+                media_url=media_url,
                 direction="outbound",
                 status="sent" if sid else "failed",
                 twilio_sid=sid
             )
             session.add(message)
-            session.commit() # Commit each to show progress in dashboard
-            
-            # Batching/Throttling: PRD says 50-70/hour (~1 message per minute)
-            # For testing purposes, we'll use a shorter 2-second delay
-            time.sleep(2) 
-            
-        campaign.status = "completed"
-        session.add(campaign)
-        session.commit()
+            session.commit()
+        
+        # Batching/Throttling: Sped up for testing (1-2 seconds per message)
+        import random
+        sleep_time = random.uniform(1, 2)
+        time.sleep(sleep_time) 
+        
+    with Session(engine) as session:
+        campaign = session.get(Campaign, campaign_id)
+        if campaign:
+            campaign.status = "completed"
+            session.add(campaign)
+            session.commit()
 
 @app.post("/campaigns/{campaign_id}/send")
 def send_campaign(campaign_id: int, background_tasks: BackgroundTasks, session: Session = Depends(get_session)):
@@ -357,18 +379,19 @@ def send_campaign(campaign_id: int, background_tasks: BackgroundTasks, session: 
     return {"message": f"Campaign {campaign_id} started in background"}
 
 @app.post("/leads/{lead_id}/send_test")
-def send_test_message(lead_id: int, template: str = Form(...), session: Session = Depends(get_session)):
+def send_test_message(lead_id: int, template: str = Form(...), media_url: Optional[str] = Form(None), session: Session = Depends(get_session)):
     """Sends a one-off test message to a specific lead."""
     lead = session.get(Lead, lead_id)
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
         
     msg_text = template.replace("{{FirstName}}", lead.first_name)
-    sid = logic.send_sms(lead.phone_number, msg_text)
+    sid = logic.send_message(lead.phone_number, msg_text, media_url)
     
     message = Message(
         lead_id=lead.id,
         content=msg_text,
+        media_url=media_url,
         direction="outbound",
         status="sent" if sid else "failed",
         twilio_sid=sid
@@ -394,10 +417,22 @@ def list_campaigns(session: Session = Depends(get_session)):
 
 @app.get("/stats")
 def get_stats(session: Session = Depends(get_session)):
+    # Counts
     total_leads = len(session.exec(select(Lead)).all())
-    messages_sent = len(session.exec(select(Message).where(Message.direction == "outbound")).all())
-    replies = len(session.exec(select(Message).where(Message.direction == "inbound")).all())
     total_products = len(session.exec(select(Product)).all())
+    
+    # Message Stats
+    outbound = session.exec(select(Message).where(Message.direction == "outbound")).all()
+    inbound = session.exec(select(Message).where(Message.direction == "inbound")).all()
+    
+    sent_count = len([m for m in outbound if m.status == "sent"])
+    failed_count = len([m for m in outbound if m.status == "failed"])
+    delivered_count = len([m for m in outbound if m.status == "delivered"]) # Future-proofing
+    
+    replies = len(inbound)
+    
+    # Success rate based on sent (attempted) vs failed
+    success_rate = (sent_count / len(outbound) * 100) if outbound else 0
     
     # Intent breakdown
     intents = session.exec(select(Message.intent)).all()
@@ -409,8 +444,11 @@ def get_stats(session: Session = Depends(get_session)):
     return {
         "total_leads": total_leads,
         "total_products": total_products,
-        "messages_sent": messages_sent,
-        "reply_rate": (replies / messages_sent if messages_sent > 0 else 0) * 100,
+        "messages_sent": len(outbound),
+        "messages_delivered": sent_count + delivered_count,
+        "messages_failed": failed_count,
+        "success_rate": success_rate,
+        "reply_rate": (replies / len(outbound) if outbound else 0) * 100,
         "intents": intent_counts
     }
 
